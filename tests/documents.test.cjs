@@ -193,6 +193,149 @@ test("employee bootstrap APIs provide sequences and saved suggestions", async ()
   }
 });
 
+test("employee HTTP routes cover documents, income, administration, and authenticated WebSocket updates", async () => {
+  const { context, service } = setup();
+  const owner = service.setupOwner({
+    username: "owner.routes",
+    full_name: "مالك المسارات",
+    password: "RoutesPass123!",
+  });
+  const server = await startLocalServer(context, service, 0, {
+    createBackup: async () => "backup-test",
+    restoreBackup: async () => null,
+    openDataFolder: async () => {},
+  });
+  const base = `http://127.0.0.1:${server.port}`;
+  const headers = { Authorization: `Bearer ${owner.session.token}`, "Content-Type": "application/json" };
+  const call = async (route, method = "GET", body) => {
+    const response = await fetch(`${base}${route}`, {
+      method,
+      headers,
+      body: body === undefined ? undefined : JSON.stringify(body),
+    });
+    const payload = await response.json();
+    assert.equal(response.ok, true, `${method} ${route}: ${payload.error ?? response.status}`);
+    return payload;
+  };
+  let socket;
+  try {
+    const sequences = await call("/api/sequences");
+    assert.equal((await call("/api/sequences", "POST", sequences)).ok, true);
+    assert.equal(service.captureSession().userId, owner.session.user.id);
+
+    const suggestion = await call("/api/service-suggestions", "POST", { description: "خدمة شبكة", unit_price: 150 });
+    assert.equal(suggestion.description, "خدمة شبكة");
+    const note = await call("/api/note-suggestions", "POST", { text: "ملاحظة اختبار" });
+    assert.equal(note.text, "ملاحظة اختبار");
+    await call(`/api/note-suggestions/${note.id}`, "DELETE");
+
+    const imageForm = new FormData();
+    imageForm.set("file", new Blob([Buffer.from("image-data")]), "logo.png");
+    const imageResponse = await fetch(`${base}/api/images`, { method: "POST", headers: { Authorization: headers.Authorization }, body: imageForm });
+    const image = await imageResponse.json();
+    assert.equal(imageResponse.ok, true, image.error);
+    const imageName = path.basename(image.path);
+    const imageDownload = await fetch(`${base}/api/images/${encodeURIComponent(imageName)}`, { headers: { Authorization: headers.Authorization } });
+    assert.equal(imageDownload.ok, true);
+    assert.equal(Buffer.from(await imageDownload.arrayBuffer()).toString(), "image-data");
+
+    const customer = await call("/api/customers", "POST", { name: "عميل الشبكة", address: "", phone: "", email: "", nif: "", notes: "" });
+    assert.equal((await call(`/api/customers/${customer.id}/summary`)).documents.length, 0);
+
+    const created = await call("/api/documents", "POST", draft("INVOICE", {
+      customer_id: customer.id,
+      issue_now: false,
+    }));
+    assert.equal((await call(`/api/documents/${created.id}`)).id, created.id);
+    const updated = await call(`/api/documents/${created.id}`, "PATCH", {
+      ...draft("INVOICE", { customer_id: customer.id, issue_now: false }),
+      version: created.version,
+    });
+    assert.equal(updated.version, created.version + 1);
+    const issued = await call(`/api/documents/${created.id}/issue`, "POST", {});
+    assert.ok(issued.number);
+    await call("/api/payments", "POST", { invoice_id: created.id, amount: 25, method: "Espèces", date: "2026-05-01" });
+    assert.ok((await call(`/api/documents/${created.id}/related`)).length > 0);
+    assert.ok((await call(`/api/documents/${created.id}/history`)).length > 0);
+    assert.equal((await call(`/api/documents/${created.id}/duplicate`, "POST", {})).status, "DRAFT");
+    await call(`/api/documents/${created.id}/cancel`, "POST", { reason: "إلغاء اختبار" });
+
+    const date = "2026-05-01";
+    await call("/api/income/opening", "POST", { date, amount: 100 });
+    await call("/api/income/closing", "POST", { date, amount: 250 });
+    assert.ok((await call("/api/income")).some((record) => record.business_date === date));
+    const report = await call(`/api/income/report?from=${date}&to=${date}`);
+    assert.equal(report.rows.length, 1);
+
+    const createdUser = await call("/api/users", "POST", {
+      username: "employee.routes", full_name: "موظف اختبار", password: "EmployeePass123!", role: "VIEWER",
+    });
+    assert.equal((await call(`/api/users/${createdUser.id}`, "PATCH", {
+      full_name: "موظف معدّل", role: "VIEWER", is_active: true,
+    })).full_name, "موظف معدّل");
+    assert.ok((await call("/api/permissions")).length > 0);
+    assert.ok((await call("/api/permissions/MANAGER")).length > 0);
+    await call("/api/permissions/VIEWER", "PUT", { permission_ids: [] });
+    assert.ok(Array.isArray(await call("/api/audit")));
+
+    assert.equal((await call("/api/backup/create", "POST", {})).path, "backup-test");
+    assert.equal((await call("/api/backup/restore", "POST", {})).restored, false);
+    assert.equal((await call("/api/data/open-folder", "POST", {})).ok, true);
+
+    const WebSocket = require("ws");
+    socket = new WebSocket(`ws://127.0.0.1:${server.port}/ws`);
+    await new Promise((resolve, reject) => {
+      socket.once("open", () => {
+        socket.send(JSON.stringify({ type: "authenticate", token: owner.session.token }));
+        resolve();
+      });
+      socket.once("error", reject);
+    });
+    const connected = await new Promise((resolve) => socket.once("message", (data) => resolve(JSON.parse(data.toString()))));
+    assert.equal(connected.event, "connected");
+    const update = new Promise((resolve) => socket.once("message", (data) => resolve(JSON.parse(data.toString()))));
+    server.broadcast("documents.changed", { id: created.id });
+    assert.equal((await update).event, "documents.changed");
+  } finally {
+    if (socket) socket.close();
+    await server.close();
+  }
+});
+
+test("HTTP authorization enforces role permissions on the server", async () => {
+  const { context, service } = setup();
+  service.setupOwner({
+    username: "owner.guards",
+    full_name: "مالك الصلاحيات",
+    password: "GuardsPass123!",
+  });
+  service.createUser({
+    username: "viewer.guards",
+    full_name: "عارض فقط",
+    password: "ViewerPass123!",
+    role: "VIEWER",
+  });
+  const server = await startLocalServer(context, service, 0);
+  const base = `http://127.0.0.1:${server.port}`;
+  try {
+    const loginResponse = await fetch(`${base}/api/auth/login`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ username: "viewer.guards", password: "ViewerPass123!" }),
+    });
+    assert.equal(loginResponse.ok, true);
+    const login = await loginResponse.json();
+    const headers = { Authorization: `Bearer ${login.session.token}`, "Content-Type": "application/json" };
+    assert.equal((await fetch(`${base}/api/documents`, { headers })).ok, true);
+    assert.equal((await fetch(`${base}/api/sequences`, {
+      method: "POST", headers, body: JSON.stringify([]),
+    })).status, 403);
+    assert.equal((await fetch(`${base}/api/users`, { headers })).status, 403);
+  } finally {
+    await server.close();
+  }
+});
+
 test("Phase 5 concurrent HTTP document issuance reserves unique invoice numbers", async () => {
   const { context, service } = setup();
   const owner = service.setupOwner({

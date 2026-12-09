@@ -245,7 +245,7 @@ function LoginScreen({
   </div>;
 }
 
-function UsersPage({ onError, onNotice }: { onError: (message: string) => void; onNotice: (message: string) => void }) {
+function UsersPage({ refreshKey, onError, onNotice }: { refreshKey: number; onError: (message: string) => void; onNotice: (message: string) => void }) {
   const [users, setUsers] = useState<AppUser[]>([]);
   const [username, setUsername] = useState("");
   const [fullName, setFullName] = useState("");
@@ -260,7 +260,7 @@ function UsersPage({ onError, onNotice }: { onError: (message: string) => void; 
   async function loadPermissions(selectedRole: UserRole) {
     try { setPermissions(await window.appApi.listRolePermissions(selectedRole)); } catch (reason) { onError(reason instanceof Error ? reason.message : String(reason)); }
   }
-  useEffect(() => { void loadUsers(); void loadPermissions(roleForPermissions); }, []);
+  useEffect(() => { void loadUsers(); void loadPermissions(roleForPermissions); }, [refreshKey]);
 
   async function createUser() {
     try {
@@ -326,7 +326,7 @@ function UsersPage({ onError, onNotice }: { onError: (message: string) => void; 
   </div>;
 }
 
-function AuditPage({ onError }: { onError: (message: string) => void }) {
+function AuditPage({ refreshKey, onError }: { refreshKey: number; onError: (message: string) => void }) {
   const [filters, setFilters] = useState<AuditFilters>({ search: "", user_id: "", entity_type: "", from: "", to: "" });
   const [records, setRecords] = useState<AuditLogRecord[]>([]);
   const [users, setUsers] = useState<AppUser[]>([]);
@@ -338,7 +338,7 @@ function AuditPage({ onError }: { onError: (message: string) => void }) {
     window.appApi.listUsers().then(setUsers).catch((reason) => {
       onError(reason instanceof Error ? reason.message : String(reason));
     });
-  }, []);
+  }, [refreshKey]);
 
   return <div className="stack">
     <div className="panel">
@@ -460,6 +460,7 @@ export function App() {
   const [uploadCategoryId, setUploadCategoryId] = useState("");
   const [newCategoryName, setNewCategoryName] = useState("");
   const [fileSort, setFileSort] = useState<"newest" | "name">("newest");
+  const [networkRevision, setNetworkRevision] = useState(0);
 
   async function loadAll() {
     setLoading(true);
@@ -499,6 +500,43 @@ export function App() {
     }
   }
   useEffect(() => { void initializeAuth(); }, []);
+  useEffect(() => window.appApi.onNetworkEvent((event) => {
+    if (event.event === "connected") return;
+    if (event.event === "session.expired") {
+      sessionStorage.removeItem("app_auth_token");
+      setAuthUser(null);
+      setAuthToken("");
+      setAuthStatus((current) => current ? { ...current, session_user: null } : current);
+      setError("انتهت الجلسة أو أُلغيت من جهاز الرئيس. سجّل الدخول مجدداً.");
+      return;
+    }
+    if (["business.changed", "tax.changed", "sequences.changed", "suggestions.changed"].includes(event.event)) {
+      Promise.all([
+        window.appApi.getBusinessSettings(),
+        window.appApi.getTaxSettings(),
+        window.appApi.getSequences(),
+        window.appApi.listServiceSuggestions(),
+        window.appApi.listNoteSuggestions(),
+      ]).then(([nextBusiness, nextTax, nextSequences, nextServices, nextNotes]) => {
+        setBusiness(nextBusiness);
+        setTax(nextTax);
+        setSequences(nextSequences);
+        setServiceSuggestions(nextServices);
+        setNoteSuggestions(nextNotes);
+      }).catch((reason) => setError(messageOf(reason)));
+    }
+    if (event.event === "backup.restoring" && event.payload && typeof event.payload === "object" &&
+        "message" in event.payload && typeof event.payload.message === "string") {
+      setNotice(event.payload.message);
+    }
+    if (event.event === "backup.restored") {
+      sessionStorage.removeItem("app_auth_token");
+      setAuthUser(null);
+      setAuthToken("");
+      void window.appApi.authStatus().then(setAuthStatus).catch((reason) => setError(messageOf(reason)));
+    }
+    setNetworkRevision((revision) => revision + 1);
+  }), []);
   useEffect(() => {
     if (page !== "documents" && page !== "customers" && page !== "dashboard") return;
     const timer = window.setTimeout(() => {
@@ -507,7 +545,7 @@ export function App() {
         .catch((reason) => setError(messageOf(reason)));
     }, 180);
     return () => window.clearTimeout(timer);
-  }, [filters, customerQuery, page]);
+  }, [filters, customerQuery, page, networkRevision]);
   useEffect(() => {
     if (page !== "files") return;
     const timer = window.setTimeout(() => {
@@ -521,7 +559,7 @@ export function App() {
       }).catch((reason) => setError(messageOf(reason)));
     }, 150);
     return () => window.clearTimeout(timer);
-  }, [fileQuery, fileCategoryFilter, page]);
+  }, [fileQuery, fileCategoryFilter, page, networkRevision]);
 
   function messageOf(reason: unknown) {
     return reason instanceof Error ? reason.message : String(reason);
@@ -737,6 +775,15 @@ export function App() {
       }}
     />;
   }
+  if (authStatus?.setup_required && networkSettings?.mode === "client") {
+    return <div className="auth-screen" dir="rtl"><div className="auth-card">
+      <span className="auth-icon"><ShieldCheck size={28} /></span>
+      <h1>بانتظار إعداد جهاز الرئيس</h1>
+      <p>يجب إنشاء حساب الرئيس أولاً من التطبيق على جهاز الخادم، ثم أعد المحاولة هنا.</p>
+      {error && <div className="alert error"><X size={17} /><span>{error}</span></div>}
+      <button className="button primary auth-button" onClick={() => void initializeAuth()}>إعادة المحاولة</button>
+    </div></div>;
+  }
   if (authStatus?.setup_required) {
     return <OwnerSetup onComplete={(token, user) => void completeLogin(token, user)} />;
   }
@@ -800,7 +847,7 @@ export function App() {
             onSelect={selectCustomer} onNew={() => { setCustomerForm(customerBlank()); setEditingCustomer(null); setShowCustomerForm(true); }}
             onEdit={(c) => { setCustomerForm({ name: c.name, address: c.address, phone: c.phone, email: c.email, nif: c.nif, notes: c.notes }); setEditingCustomer(c.id); setShowCustomerForm(true); }}
             onOpen={openDocument} />}
-          {page === "income" && <DailyIncomePage onError={(message) => setError(message)} onNotice={(message) => setNotice(message)} />}
+          {page === "income" && <DailyIncomePage refreshKey={networkRevision} onError={(message) => setError(message)} onNotice={(message) => setNotice(message)} />}
           {page === "shop" && <ShopSettings business={business} setBusiness={setBusiness} onSave={saveBusiness} onImage={chooseImage} />}
           {page === "tax" && <TaxSettingsPage tax={tax} setTax={setTax} sequences={sequences} setSequences={setSequences} onSaveTax={saveTax} onSaveSequences={saveSequenceSettings} />}
           {page === "files" && <FilesPage files={managedFiles} categories={fileCategories} query={fileQuery}
@@ -811,8 +858,8 @@ export function App() {
             onReorderCategories={reorderFileCategories} onRename={renameManagedFile}
             onSetCategory={setManagedFileCategory} onDownload={downloadManagedFile} onOpen={openManagedFile} onDelete={deleteManagedFile} />}
           {page === "backup" && <BackupPage onError={(message) => setError(message)} onNotice={setNotice} />}
-          {page === "users" && authUser.role === "OWNER" && <UsersPage onError={(message) => setError(message)} onNotice={setNotice} />}
-          {page === "audit" && authUser.role === "OWNER" && <AuditPage onError={(message) => setError(message)} />}
+          {page === "users" && authUser.role === "OWNER" && <UsersPage refreshKey={networkRevision} onError={(message) => setError(message)} onNotice={setNotice} />}
+          {page === "audit" && authUser.role === "OWNER" && <AuditPage refreshKey={networkRevision} onError={(message) => setError(message)} />}
           {page === "network" && authUser.role === "OWNER" && <NetworkPage onError={(message) => setError(message)} onNotice={setNotice} />}
         </>}
       </section>
@@ -970,7 +1017,7 @@ function IncomeTrendChart({ records }: { records: DailyIncomeRecord[] }) {
   </div>;
 }
 
-function DailyIncomePage({ onError, onNotice }: { onError: (message: string) => void; onNotice: (message: string) => void }) {
+function DailyIncomePage({ refreshKey, onError, onNotice }: { refreshKey: number; onError: (message: string) => void; onNotice: (message: string) => void }) {
   const [records, setRecords] = useState<DailyIncomeRecord[]>([]);
   const [selectedDate, setSelectedDate] = useState(() => {
     const date = new Date();
@@ -1018,7 +1065,7 @@ function DailyIncomePage({ onError, onNotice }: { onError: (message: string) => 
         setRevenueAmount(String(current.revenue_amount ?? 0));
       }
     }).catch((reason) => onError(getErrorMessage(reason)));
-  }, []);
+  }, [selectedDate, refreshKey]);
 
   function chooseDate(date: string) {
     setSelectedDate(date);

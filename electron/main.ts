@@ -9,10 +9,11 @@ import { BusinessService } from "./service";
 import { createWordDocument, type WordDocumentImage } from "./word-export";
 import ExcelJS from "exceljs";
 import { Document, Packer, Paragraph, Table, TableCell, TableRow, TextRun, WidthType } from "docx";
-import type { BusinessSettings, DocumentRecord, ManagedFileRecord } from "../shared/types";
+import type { AuthStatus, BusinessSettings, DocumentRecord, ManagedFileRecord } from "../shared/types";
 import type { NetworkSettings } from "../shared/types";
 import { loadNetworkSettings, saveNetworkSettings } from "./network";
 import { startLocalServer, type LocalServerHandle } from "./http-server";
+import { WebSocket } from "ws";
 
 let context: DatabaseContext;
 let service: BusinessService;
@@ -20,6 +21,8 @@ let mainWindow: BrowserWindow | null = null;
 let localServer: LocalServerHandle | null = null;
 let networkSettings: NetworkSettings;
 let networkToken = "";
+let networkSocket: WebSocket | null = null;
+let networkReconnectTimer: NodeJS.Timeout | null = null;
 const now = () => new Date().toISOString();
 
 function createWindow(): void {
@@ -118,9 +121,7 @@ function formatDate(value: string): string {
   return Number.isNaN(date.getTime()) ? value : new Intl.DateTimeFormat("fr-FR").format(date);
 }
 
-async function printDocument(id: number, exportPdf: boolean): Promise<string | null> {
-  const document = service.getDocument(id);
-  if (!document) throw new Error("Document introuvable.");
+async function printDocumentRecord(document: DocumentRecord, exportPdf: boolean): Promise<string | null> {
   const printDirectory = fs.mkdtempSync(path.join(app.getPath("temp"), "cyber-cafe-print-"));
   const htmlPath = path.join(printDirectory, "document.html");
   let printWindow: BrowserWindow | null = null;
@@ -152,6 +153,12 @@ async function printDocument(id: number, exportPdf: boolean): Promise<string | n
   }
 }
 
+async function printDocument(id: number, exportPdf: boolean): Promise<string | null> {
+  const document = service.getDocument(id);
+  if (!document) throw new Error("Document introuvable.");
+  return printDocumentRecord(document, exportPdf);
+}
+
 function wordImage(filePath: string): WordDocumentImage | undefined {
   if (!filePath) return undefined;
   const image = nativeImage.createFromPath(filePath);
@@ -165,9 +172,7 @@ function wordImage(filePath: string): WordDocumentImage | undefined {
   };
 }
 
-async function openDocumentWord(id: number): Promise<void> {
-  const document = service.getDocument(id);
-  if (!document) throw new Error("Document introuvable.");
+async function openDocumentWordRecord(document: DocumentRecord): Promise<void> {
   const business = JSON.parse(document.business_snapshot) as BusinessSettings;
   const buffer = await createWordDocument(document, {
     logo: wordImage(business.logo_path),
@@ -175,16 +180,141 @@ async function openDocumentWord(id: number): Promise<void> {
   });
   const wordDirectory = path.join(app.getPath("temp"), "cyber-cafe-word");
   fs.mkdirSync(wordDirectory, { recursive: true });
-  const safeNumber = (document.number ?? `document-${id}`).replace(/[<>:"/\\|?*]/g, "_");
+  const safeNumber = (document.number ?? `document-${document.id}`).replace(/[<>:"/\\|?*]/g, "_");
   const wordPath = path.join(wordDirectory, `${safeNumber}-${randomUUID()}.docx`);
   fs.writeFileSync(wordPath, buffer);
   const error = await shell.openPath(wordPath);
   if (error) throw new Error(`تعذر فتح المستند في تطبيق Word الافتراضي: ${error}`);
 }
 
+async function getNetworkDocument(id: number): Promise<DocumentRecord> {
+  const document = await httpRequest<DocumentRecord>(`/api/documents/${id}`, "GET", undefined, networkToken);
+  const business = JSON.parse(document.business_snapshot) as BusinessSettings;
+  for (const key of ["logo_path", "signature_path"] as const) {
+    const remotePath = business[key];
+    if (!remotePath) continue;
+    const filename = path.basename(remotePath);
+    if (!/^[0-9a-f-]{36}\.(png|jpe?g|webp)$/i.test(filename)) {
+      throw new Error("مسار صورة المستند على الخادم غير صالح.");
+    }
+    const response = await fetch(`http://${networkSettings.host}:${networkSettings.port}/api/images/${encodeURIComponent(filename)}`, {
+      headers: { Authorization: `Bearer ${networkToken}` },
+    });
+    if (!response.ok) throw new Error(`تعذر تحميل صورة المستند (${response.status}).`);
+    const imageFolder = path.join(app.getPath("userData"), "network-image-cache");
+    fs.mkdirSync(imageFolder, { recursive: true });
+    const cachedPath = path.join(imageFolder, `${id}-${filename}`);
+    fs.writeFileSync(cachedPath, Buffer.from(await response.arrayBuffer()));
+    business[key] = cachedPath;
+  }
+  document.business_snapshot = JSON.stringify(business);
+  return document;
+}
+
+async function openDocumentWord(id: number): Promise<void> {
+  const document = service.getDocument(id);
+  if (!document) throw new Error("Document introuvable.");
+  return openDocumentWordRecord(document);
+}
+
+async function exportNetworkIncomeReport(
+  from: string,
+  to: string,
+  format: "xlsx" | "docx",
+  rows: Array<{ date: string; opening: number; closing: number; revenue: number; expenses: number; shop_expenses: number; net: number }>,
+  expenses: Array<{ business_date: string; name: string; amount: number; category_name: string | null; expense_type: "SHOP" | "GENERAL" }>,
+): Promise<string> {
+  const reportFolder = path.join(app.getPath("userData"), "network-reports");
+  fs.mkdirSync(reportFolder, { recursive: true });
+  const stamp = new Date().toISOString().replace(/[:.]/g, "-");
+  const filePath = path.join(reportFolder, `rapport-revenus-${from}-${to}-${stamp}.${format}`);
+  const totals = rows.reduce((sum, row) => ({
+    opening: sum.opening + row.opening,
+    closing: sum.closing + row.closing,
+    revenue: sum.revenue + row.revenue,
+    expenses: sum.expenses + row.expenses,
+    shop_expenses: sum.shop_expenses + row.shop_expenses,
+    net: sum.net + row.net,
+  }), { opening: 0, closing: 0, revenue: 0, expenses: 0, shop_expenses: 0, net: 0 });
+
+  if (format === "xlsx") {
+    const workbook = new ExcelJS.Workbook();
+    const incomeSheet = workbook.addWorksheet("Revenus et dépenses");
+    incomeSheet.addRows([
+      ["Rapport complet des revenus et dépenses"],
+      [`Période du ${from} au ${to}`],
+      ["Date", "Ouverture", "Fermeture", "Revenus", "Dépenses", "Dépenses du local", "Revenu net"],
+      ...rows.map((row) => [row.date, row.opening, row.closing, row.revenue, row.expenses, row.shop_expenses, row.net]),
+      ["TOTAL", totals.opening, totals.closing, totals.revenue, totals.expenses, totals.shop_expenses, totals.net],
+    ]);
+    incomeSheet.mergeCells("A1:G1");
+    incomeSheet.mergeCells("A2:G2");
+    incomeSheet.columns = [
+      { width: 14 }, { width: 16 }, { width: 16 }, { width: 16 }, { width: 16 }, { width: 20 }, { width: 16 },
+    ];
+    incomeSheet.getRow(3).font = { bold: true, color: { argb: "FFFFFFFF" } };
+    incomeSheet.getRow(3).fill = { type: "pattern", pattern: "solid", fgColor: { argb: "FF166F68" } };
+    incomeSheet.lastRow!.font = { bold: true, color: { argb: "FF166F68" } };
+    incomeSheet.views = [{ state: "frozen", ySplit: 3 }];
+    for (let rowNumber = 4; rowNumber <= incomeSheet.lastRow!.number; rowNumber++) {
+      for (let columnNumber = 2; columnNumber <= 7; columnNumber++) {
+        incomeSheet.getCell(rowNumber, columnNumber).numFmt = '#,##0.00 "DZD"';
+      }
+    }
+
+    const expenseSheet = workbook.addWorksheet("Détail des dépenses");
+    expenseSheet.addRow(["Date", "Nom de la dépense", "Montant", "Catégorie", "Type"]);
+    expenses.forEach((expense) => expenseSheet.addRow([
+      expense.business_date, expense.name, expense.amount, expense.category_name ?? "Sans catégorie",
+      expense.expense_type === "SHOP" ? "Dépense du local" : "Autre dépense",
+    ]));
+    expenseSheet.addRow(["TOTAL", "", expenses.reduce((sum, expense) => sum + expense.amount, 0), "", ""]);
+    expenseSheet.columns = [{ width: 14 }, { width: 28 }, { width: 16 }, { width: 20 }, { width: 18 }];
+    expenseSheet.getRow(1).font = { bold: true, color: { argb: "FFFFFFFF" } };
+    expenseSheet.getRow(1).fill = { type: "pattern", pattern: "solid", fgColor: { argb: "FF166F68" } };
+    expenseSheet.lastRow!.font = { bold: true, color: { argb: "FF166F68" } };
+    for (let rowNumber = 2; rowNumber <= expenseSheet.lastRow!.number; rowNumber++) {
+      expenseSheet.getCell(rowNumber, 3).numFmt = '#,##0.00 "DZD"';
+    }
+    await workbook.xlsx.writeFile(filePath);
+  } else {
+    const makeTable = (headers: string[], body: string[][]) => new Table({
+      width: { size: 100, type: WidthType.PERCENTAGE },
+      rows: [
+        new TableRow({ tableHeader: true, children: headers.map((text) =>
+          new TableCell({ children: [new Paragraph({ children: [new TextRun({ text, bold: true, color: "FFFFFF" })] })] })) }),
+        ...body.map((row) => new TableRow({ children: row.map((text) =>
+          new TableCell({ children: [new Paragraph(text)] })) })),
+      ],
+    });
+    const incomeRows = rows.map((row) => [
+      row.date, row.opening.toFixed(2), row.closing.toFixed(2), row.revenue.toFixed(2),
+      row.expenses.toFixed(2), row.shop_expenses.toFixed(2), row.net.toFixed(2),
+    ]);
+    incomeRows.push(["TOTAL", totals.opening.toFixed(2), totals.closing.toFixed(2), totals.revenue.toFixed(2),
+      totals.expenses.toFixed(2), totals.shop_expenses.toFixed(2), totals.net.toFixed(2)]);
+    const expenseRows = expenses.map((expense) => [
+      expense.business_date, expense.name, expense.amount.toFixed(2), expense.category_name ?? "Sans catégorie",
+      expense.expense_type === "SHOP" ? "Dépense du local" : "Autre dépense",
+    ]);
+    expenseRows.push(["TOTAL", "", expenses.reduce((sum, expense) => sum + expense.amount, 0).toFixed(2), "", ""]);
+    const doc = new Document({ sections: [{ children: [
+      new Paragraph({ children: [new TextRun({ text: "Rapport des revenus et dépenses", bold: true, size: 32, color: "166F68" })] }),
+      new Paragraph(`Période: ${from} au ${to}`),
+      makeTable(["Date", "Ouverture", "Fermeture", "Revenus", "Dépenses", "Dépenses du local", "Net"], incomeRows),
+      new Paragraph({ children: [new TextRun({ text: "Détail des dépenses", bold: true, size: 24, color: "166F68" })] }),
+      makeTable(["Date", "Nom", "Montant", "Catégorie", "Type"], expenseRows),
+    ] }] });
+    fs.writeFileSync(filePath, await Packer.toBuffer(doc));
+  }
+  const openError = await shell.openPath(filePath);
+  if (openError) throw new Error(`تعذر فتح التقرير مباشرةً: ${openError}`);
+  return filePath;
+}
+
 async function httpRequest<T>(
   pathName: string,
-  method: "GET" | "POST" | "PATCH" | "DELETE" = "GET",
+  method: "GET" | "POST" | "PUT" | "PATCH" | "DELETE" = "GET",
   body?: unknown,
   token?: string,
 ): Promise<T> {
@@ -200,6 +330,51 @@ async function httpRequest<T>(
   const payload = await response.json().catch(() => ({ error: "استجابة الخادم غير صالحة." })) as T & { error?: string };
   if (!response.ok) throw new Error(payload.error ?? `فشل طلب الشبكة (${response.status}).`);
   return payload;
+}
+
+function stopNetworkSocket(): void {
+  if (networkReconnectTimer) clearTimeout(networkReconnectTimer);
+  networkReconnectTimer = null;
+  const socket = networkSocket;
+  networkSocket = null;
+  if (socket && socket.readyState < WebSocket.CLOSING) socket.close();
+}
+
+function connectNetworkSocket(): void {
+  if (networkSettings.mode !== "client" || !networkToken || networkSocket) return;
+  const socket = new WebSocket(`ws://${networkSettings.host}:${networkSettings.port}/ws`);
+  networkSocket = socket;
+  socket.on("open", () => {
+    socket.send(JSON.stringify({ type: "authenticate", token: networkToken }));
+  });
+  socket.on("message", (data) => {
+    try {
+      const event = JSON.parse(data.toString()) as { event?: string; payload?: unknown };
+      if (event.event && mainWindow && !mainWindow.isDestroyed()) {
+        mainWindow.webContents.send("network:event", event);
+      }
+    } catch (error) {
+      console.error("Invalid network event:", error instanceof Error ? error.message : String(error));
+    }
+  });
+  socket.on("close", (code) => {
+    if (networkSocket !== socket) return;
+    networkSocket = null;
+    if (code === 1008) {
+      networkToken = "";
+      if (mainWindow && !mainWindow.isDestroyed()) {
+        mainWindow.webContents.send("network:event", { event: "session.expired" });
+      }
+      return;
+    }
+    if (networkToken && networkSettings.mode === "client" && !networkReconnectTimer) {
+      networkReconnectTimer = setTimeout(() => {
+        networkReconnectTimer = null;
+        connectNetworkSocket();
+      }, 3000);
+    }
+  });
+  socket.on("error", () => socket.close());
 }
 
 async function fetchNetworkFile(id: number): Promise<{ file: ManagedFileRecord; bytes: Buffer }> {
@@ -218,13 +393,17 @@ async function fetchNetworkFile(id: number): Promise<{ file: ManagedFileRecord; 
 function registerNetworkHandlers(): void {
   ipcMain.handle("network:get", () => networkSettings);
   ipcMain.handle("network:save", (_event, value: NetworkSettings) => {
-    const previousMode = networkSettings.mode;
+    const previousSettings = networkSettings;
     networkSettings = saveNetworkSettings(app.getPath("userData"), value);
-    if (previousMode !== networkSettings.mode) {
+    if (previousSettings.mode !== networkSettings.mode) {
+      stopNetworkSocket();
       setImmediate(() => {
         app.relaunch();
         app.quit();
       });
+    } else if (previousSettings.host !== networkSettings.host || previousSettings.port !== networkSettings.port) {
+      stopNetworkSocket();
+      connectNetworkSocket();
     }
     return networkSettings;
   });
@@ -238,22 +417,36 @@ function registerNetworkHandlers(): void {
     httpRequest("/api/locks/acquire", "POST", { entity_type: entityType, entity_id: entityId }, networkToken));
   ipcMain.handle("locks:release", (_event, entityType: string, entityId: string) =>
     httpRequest("/api/locks/release", "POST", { entity_type: entityType, entity_id: entityId }, networkToken));
-  ipcMain.handle("auth:status", (_event, token?: string) =>
-    httpRequest("/api/auth/status", "GET", undefined, token));
+  ipcMain.handle("auth:status", async (_event, token?: string) => {
+    const status = await httpRequest<AuthStatus>("/api/auth/status", "GET", undefined, token);
+    if (token && status.session_user) {
+      networkToken = token;
+      connectNetworkSocket();
+    } else if (networkSettings.mode === "client") {
+      networkToken = "";
+      stopNetworkSocket();
+    }
+    return status;
+  });
   ipcMain.handle("auth:setup-owner", (_event, value) =>
     httpRequest("/api/auth/setup-owner", "POST", value).then((result) => {
       const login = result as { session: { token: string } };
       networkToken = login.session.token;
+      connectNetworkSocket();
       return result;
     }));
   ipcMain.handle("auth:login", (_event, value) =>
     httpRequest("/api/auth/login", "POST", value).then((result) => {
       const login = result as { session: { token: string } };
       networkToken = login.session.token;
+      connectNetworkSocket();
       return result;
     }));
   ipcMain.handle("auth:logout", (_event, token: string) =>
-    httpRequest("/api/auth/logout", "POST", {}, token || networkToken).finally(() => { networkToken = ""; }));
+    httpRequest("/api/auth/logout", "POST", {}, token || networkToken).finally(() => {
+      networkToken = "";
+      stopNetworkSocket();
+    }));
   ipcMain.handle("business:get", (_event, token?: string) =>
     httpRequest("/api/business", "GET", undefined, token || networkToken));
   ipcMain.handle("business:save", (_event, value, token?: string) =>
@@ -264,14 +457,41 @@ function registerNetworkHandlers(): void {
     httpRequest("/api/tax", "POST", value, token || networkToken));
   ipcMain.handle("sequences:get", () =>
     httpRequest("/api/sequences", "GET", undefined, networkToken));
+  ipcMain.handle("sequences:save", (_event, values) =>
+    httpRequest("/api/sequences", "POST", values, networkToken));
   ipcMain.handle("service-suggestions:list", () =>
     httpRequest("/api/service-suggestions", "GET", undefined, networkToken));
+  ipcMain.handle("service-suggestions:save", (_event, value) =>
+    httpRequest("/api/service-suggestions", "POST", value, networkToken));
   ipcMain.handle("note-suggestions:list", () =>
     httpRequest("/api/note-suggestions", "GET", undefined, networkToken));
+  ipcMain.handle("note-suggestions:save", (_event, text: string) =>
+    httpRequest("/api/note-suggestions", "POST", { text }, networkToken));
+  ipcMain.handle("note-suggestions:delete", (_event, id: number) =>
+    httpRequest(`/api/note-suggestions/${id}`, "DELETE", undefined, networkToken));
+  ipcMain.handle("image:choose", async () => {
+    const result = await dialog.showOpenDialog(mainWindow!, {
+      properties: ["openFile"], filters: [{ name: "Images", extensions: ["png", "jpg", "jpeg", "webp"] }],
+    });
+    if (result.canceled || !result.filePaths[0]) return null;
+    const sourcePath = result.filePaths[0];
+    const form = new FormData();
+    form.append("file", new Blob([new Uint8Array(fs.readFileSync(sourcePath))]), path.basename(sourcePath));
+    const response = await fetch(`http://${networkSettings.host}:${networkSettings.port}/api/images`, {
+      method: "POST",
+      headers: { Authorization: `Bearer ${networkToken}` },
+      body: form,
+    });
+    const payload = await response.json() as { path?: string; error?: string };
+    if (!response.ok || !payload.path) throw new Error(payload.error ?? `فشل رفع الصورة (${response.status}).`);
+    return payload.path;
+  });
   ipcMain.handle("customers:list", (_event, search: string, token?: string) =>
     httpRequest(`/api/customers?search=${encodeURIComponent(search)}`, "GET", undefined, token || networkToken));
   ipcMain.handle("customers:save", (_event, value, token?: string) =>
     httpRequest("/api/customers", "POST", value, token || networkToken));
+  ipcMain.handle("customers:summary", (_event, id: number) =>
+    httpRequest(`/api/customers/${id}/summary`, "GET", undefined, networkToken));
   ipcMain.handle("documents:list", (_event, filters, token?: string) => {
     const query = new URLSearchParams();
     for (const [key, value] of Object.entries(filters ?? {})) {
@@ -281,6 +501,35 @@ function registerNetworkHandlers(): void {
   });
   ipcMain.handle("documents:save", (_event, value, token?: string) =>
     httpRequest("/api/documents", "POST", value, token || networkToken));
+  ipcMain.handle("documents:get", (_event, id: number) =>
+    httpRequest(`/api/documents/${id}`, "GET", undefined, networkToken).catch((error) => {
+      if (error instanceof Error && error.message.includes("المستند غير موجود")) return null;
+      throw error;
+    }));
+  ipcMain.handle("documents:related", (_event, id: number) =>
+    httpRequest(`/api/documents/${id}/related`, "GET", undefined, networkToken));
+  ipcMain.handle("documents:update", (_event, id: number, value) =>
+    httpRequest(`/api/documents/${id}`, "PATCH", value, networkToken));
+  ipcMain.handle("documents:delete", (_event, id: number) =>
+    httpRequest(`/api/documents/${id}`, "DELETE", undefined, networkToken));
+  ipcMain.handle("documents:issue", (_event, id: number) =>
+    httpRequest(`/api/documents/${id}/issue`, "POST", {}, networkToken));
+  ipcMain.handle("documents:convert", (_event, id: number) =>
+    httpRequest(`/api/documents/${id}/convert`, "POST", {}, networkToken));
+  ipcMain.handle("documents:cancel", (_event, id: number, reason: string) =>
+    httpRequest(`/api/documents/${id}/cancel`, "POST", { reason }, networkToken));
+  ipcMain.handle("documents:duplicate", (_event, id: number) =>
+    httpRequest(`/api/documents/${id}/duplicate`, "POST", {}, networkToken));
+  ipcMain.handle("documents:quote-status", (_event, id: number, status: "ACCEPTED" | "REJECTED") =>
+    httpRequest(`/api/documents/${id}/quote-status`, "POST", { status }, networkToken));
+  ipcMain.handle("payments:add", (_event, value) =>
+    httpRequest("/api/payments", "POST", value, networkToken));
+  ipcMain.handle("documents:history", (_event, id: number) =>
+    httpRequest(`/api/documents/${id}/history`, "GET", undefined, networkToken));
+  ipcMain.handle("documents:print", async (_event, id: number, exportPdf: boolean) =>
+    printDocumentRecord(await getNetworkDocument(id), exportPdf));
+  ipcMain.handle("documents:open-word", async (_event, id: number) =>
+    openDocumentWordRecord(await getNetworkDocument(id)));
   ipcMain.handle("files:categories", () =>
     httpRequest("/api/file-categories", "GET", undefined, networkToken));
   ipcMain.handle("files:add-category", (_event, name: string) =>
@@ -348,10 +597,52 @@ function registerNetworkHandlers(): void {
   });
   ipcMain.handle("users:list", (_event, token?: string) =>
     httpRequest("/api/users", "GET", undefined, token || networkToken));
+  ipcMain.handle("users:create", (_event, value) =>
+    httpRequest("/api/users", "POST", value, networkToken));
+  ipcMain.handle("users:update", (_event, id: number, value) =>
+    httpRequest(`/api/users/${id}`, "PATCH", value, networkToken));
+  ipcMain.handle("users:reset-password", (_event, id: number, password: string) =>
+    httpRequest(`/api/users/${id}/reset-password`, "POST", { password }, networkToken));
+  ipcMain.handle("users:revoke-sessions", (_event, id: number) =>
+    httpRequest(`/api/users/${id}/revoke-sessions`, "POST", {}, networkToken));
+  ipcMain.handle("permissions:list", () =>
+    httpRequest("/api/permissions", "GET", undefined, networkToken));
+  ipcMain.handle("permissions:role-list", (_event, role: string) =>
+    httpRequest(`/api/permissions/${encodeURIComponent(role)}`, "GET", undefined, networkToken));
+  ipcMain.handle("permissions:role-update", (_event, role: string, permissionIds: number[]) =>
+    httpRequest(`/api/permissions/${encodeURIComponent(role)}`, "PUT", { permission_ids: permissionIds }, networkToken));
   ipcMain.handle("income:save", (_event, value, token?: string) =>
     httpRequest("/api/income", "POST", value, token || networkToken));
+  ipcMain.handle("income:list", () =>
+    httpRequest("/api/income", "GET", undefined, networkToken));
+  ipcMain.handle("income:opening-save", (_event, date: string, amount: number) =>
+    httpRequest("/api/income/opening", "POST", { date, amount }, networkToken));
+  ipcMain.handle("income:closing-save", (_event, date: string, amount: number) =>
+    httpRequest("/api/income/closing", "POST", { date, amount }, networkToken));
+  ipcMain.handle("income-expenses:list", (_event, date: string) =>
+    httpRequest(`/api/expenses?date=${encodeURIComponent(date)}`, "GET", undefined, networkToken));
   ipcMain.handle("income-expenses:add", (_event, value, token?: string) =>
     httpRequest("/api/expenses", "POST", value, token || networkToken));
+  ipcMain.handle("income-expenses:delete", (_event, id: number) =>
+    httpRequest(`/api/expenses/${id}`, "DELETE", undefined, networkToken));
+  ipcMain.handle("expense-categories:list", () =>
+    httpRequest("/api/expense-categories", "GET", undefined, networkToken));
+  ipcMain.handle("expense-categories:add", (_event, name: string) =>
+    httpRequest("/api/expense-categories", "POST", { name }, networkToken));
+  ipcMain.handle("income:export", async (_event, from: string, to: string, format: "xlsx" | "docx") => {
+    const query = new URLSearchParams({ from, to });
+    const report = await httpRequest<{
+      rows: Array<{ date: string; opening: number; closing: number; revenue: number; expenses: number; shop_expenses: number; net: number }>;
+      expenses: Array<{ business_date: string; name: string; amount: number; category_name: string | null; expense_type: "SHOP" | "GENERAL" }>;
+    }>(`/api/income/report?${query}`, "GET", undefined, networkToken);
+    return exportNetworkIncomeReport(from, to, format, report.rows, report.expenses);
+  });
+  ipcMain.handle("backup:create", () =>
+    httpRequest<{ path: string | null }>("/api/backup/create", "POST", {}, networkToken).then((result) => result.path));
+  ipcMain.handle("backup:restore", () =>
+    httpRequest("/api/backup/restore", "POST", {}, networkToken).then(() => undefined));
+  ipcMain.handle("data:open-folder", () =>
+    httpRequest("/api/data/open-folder", "POST", {}, networkToken).then(() => undefined));
   ipcMain.handle("audit:list", (_event, filters, token?: string) => {
     const query = new URLSearchParams();
     for (const [key, value] of Object.entries(filters ?? {})) {
@@ -394,7 +685,14 @@ function registerHandlers(): void {
   ipcMain.handle("locks:release", (_event, entityType: string, entityId: string) => service.releaseSoftLock(entityType, entityId));
   ipcMain.handle("network:get", () => networkSettings);
   ipcMain.handle("network:save", (_event, value: NetworkSettings) => {
+    const previousSettings = networkSettings;
     networkSettings = saveNetworkSettings(app.getPath("userData"), value);
+    if (previousSettings.mode !== networkSettings.mode || previousSettings.port !== networkSettings.port) {
+      setImmediate(() => {
+        app.relaunch();
+        app.quit();
+      });
+    }
     return networkSettings;
   });
   ipcMain.handle("network:create-pairing", (_event, deviceName?: string) =>
@@ -680,7 +978,37 @@ app.whenReady().then(async () => {
     service = new BusinessService(context);
     registerHandlers();
     try {
-      localServer = await startLocalServer(context, service, networkSettings.port);
+      localServer = await startLocalServer(context, service, networkSettings.port, {
+        createBackup: async () => {
+          const result = await dialog.showOpenDialog(mainWindow!, {
+            title: "اختر مكان حفظ النسخة الاحتياطية", properties: ["openDirectory", "createDirectory"],
+          });
+          if (result.canceled || !result.filePaths[0]) return null;
+          const target = path.join(result.filePaths[0], `cyber-cafe-backup-${new Date().toISOString().replace(/[:.]/g, "-")}`);
+          return createBackupFolder(context, target);
+        },
+        restoreBackup: async () => {
+          const result = await dialog.showOpenDialog(mainWindow!, {
+            title: "اختر مجلد النسخة الاحتياطية", properties: ["openDirectory"],
+          });
+          if (result.canceled || !result.filePaths[0]) return null;
+          const backupPath = result.filePaths[0];
+          try {
+            context = restoreDatabaseBackup(context, backupPath);
+            service = new BusinessService(context);
+            mainWindow?.reload();
+            return { context, service };
+          } catch (error) {
+            if (!context.db.open) context = openDatabase(context.userDataPath);
+            service = new BusinessService(context);
+            throw error;
+          }
+        },
+        openDataFolder: async () => {
+          const error = await shell.openPath(context.userDataPath);
+          if (error) throw new Error(`تعذر فتح مجلد بيانات الخادم: ${error}`);
+        },
+      });
       networkSettings = { ...networkSettings, port: localServer.port };
     } catch (error) {
       dialog.showErrorBox("تعذر تشغيل الخادم المحلي", error instanceof Error ? error.message : String(error));
@@ -712,6 +1040,8 @@ app.on("window-all-closed", () => {
 });
 
 app.on("before-quit", () => {
+  networkToken = "";
+  stopNetworkSocket();
   void localServer?.close();
   if (context?.db.open) {
     context.db.pragma("wal_checkpoint(TRUNCATE)");

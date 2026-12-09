@@ -276,6 +276,7 @@ export interface IncomeReportRecord {
 }
 
 export interface AppApi {
+  onNetworkEvent(listener: (event: { event: string; payload?: unknown }) => void): () => void;
   acquireSoftLock(entity_type: string, entity_id: string): Promise<SoftLock>;
   releaseSoftLock(entity_type: string, entity_id: string): Promise<void>;
   getSoftLock(entity_type: string, entity_id: string): Promise<SoftLock | null>;

@@ -33,6 +33,7 @@ import { documentTypes, type DatabaseContext } from "./database";
 type StoredBusiness = BusinessSettings;
 type TaxSnapshot = TaxSettings;
 type Sequence = { type: DocumentType; prefix: string; start_number: number };
+export type ActiveSession = { userId: number | null; role: AppUser["role"] | null };
 
 const now = () => new Date().toISOString();
 const today = () => new Date().toISOString().slice(0, 10);
@@ -170,6 +171,15 @@ export class BusinessService {
   clearSession(): void {
     this.currentUserId = null;
     this.currentUserRole = null;
+  }
+
+  captureSession(): ActiveSession {
+    return { userId: this.currentUserId, role: this.currentUserRole };
+  }
+
+  restoreSession(session: ActiveSession): void {
+    this.currentUserId = session.userId;
+    this.currentUserRole = session.role;
   }
 
   getSoftLock(entityType: string, entityId: string): SoftLock | null {
@@ -498,6 +508,7 @@ export class BusinessService {
   }
 
   saveSequences(values: Sequence[]): void {
+    this.requirePermission("settings.edit");
     const allowed = new Set<string>(documentTypes);
     const save = this.context.db.transaction(() => {
       for (const value of values) {
@@ -528,6 +539,7 @@ export class BusinessService {
   }
 
   saveServiceSuggestion(value: Pick<ServiceSuggestionRecord, "description" | "unit_price">): ServiceSuggestionRecord {
+    this.requirePermission("documents.create");
     const description = value.description.trim();
     if (!description || description.length > 150 || /[\u0000-\u001f]/.test(description)) {
       throw new Error("وصف الاقتراح مطلوب ويجب ألا يتجاوز 150 حرفاً.");
@@ -553,6 +565,7 @@ export class BusinessService {
   }
 
   saveNoteSuggestion(text: string): NoteSuggestionRecord {
+    this.requirePermission("documents.create");
     const normalized = text.trim();
     if (!normalized || normalized.length > 500 || /[\u0000-\u001f]/.test(normalized)) {
       throw new Error("نص الملاحظة مطلوب ويجب ألا يتجاوز 500 حرف.");
@@ -568,6 +581,7 @@ export class BusinessService {
   }
 
   deleteNoteSuggestion(id: number): void {
+    this.requirePermission("documents.create");
     if (!Number.isInteger(id) || id <= 0) throw new Error("معرّف الملاحظة غير صحيح.");
     this.context.db.prepare("DELETE FROM note_suggestions WHERE id=?").run(id);
   }
@@ -745,6 +759,7 @@ export class BusinessService {
   getIncomeReport(from: string, to: string): Array<{
     date: string; opening: number; closing: number; revenue: number; expenses: number; shop_expenses: number; net: number;
   }> {
+    this.requirePermission("reports.export");
     if (!/^\d{4}-\d{2}-\d{2}$/.test(from) || !/^\d{4}-\d{2}-\d{2}$/.test(to) || from > to) {
       throw new Error("حدد فترة تقرير صحيحة.");
     }
@@ -759,6 +774,7 @@ export class BusinessService {
   }
 
   getExpenseReport(from: string, to: string): DailyExpenseRecord[] {
+    this.requirePermission("reports.export");
     return this.context.db.prepare(
       `SELECT e.*,c.name AS category_name
        FROM daily_expenses e LEFT JOIN expense_categories c ON c.id=e.category_id
@@ -774,6 +790,7 @@ export class BusinessService {
   }
 
   addExpenseCategory(name: string): ExpenseCategoryRecord {
+    this.requirePermission("expenses.edit");
     const normalized = name.trim();
     if (!normalized || normalized.length > 100) throw new Error("أدخل اسم تصنيف مصروف صحيحاً.");
     const max = this.context.db.prepare("SELECT COALESCE(MAX(sort_order),-1)+1 AS next FROM expense_categories").get() as { next: number };
@@ -1063,6 +1080,8 @@ export class BusinessService {
   }
 
   convertProforma(id: number): DocumentRecord {
+    this.requirePermission("documents.create");
+    this.requirePermission("documents.issue");
     const operation = this.context.db.transaction(() => {
       const source = this.getDocument(id);
       if (!source || source.type !== "PROFORMA") {
@@ -1119,6 +1138,7 @@ export class BusinessService {
   }
 
   duplicateDocument(id: number): DocumentRecord {
+    this.requirePermission("documents.create");
     const source = this.getDocument(id);
     if (!source || !source.items) throw new Error("المستند غير موجود.");
     if (source.type === "RECEIPT") throw new Error("لا يمكن نسخ إيصال دفع كمسودة مستقلة.");
@@ -1141,6 +1161,7 @@ export class BusinessService {
   }
 
   setQuoteStatus(id: number, status: "ACCEPTED" | "REJECTED"): void {
+    this.requirePermission("documents.issue");
     const operation = this.context.db.transaction(() => {
       const document = this.getDocument(id);
       if (!document || document.type !== "QUOTE" || document.status !== "ISSUED") {
@@ -1196,6 +1217,7 @@ export class BusinessService {
   }
 
   saveImage(source: string): string {
+    this.requirePermission("settings.edit");
     const ext = path.extname(source).toLowerCase();
     if (![".png", ".jpg", ".jpeg", ".webp"].includes(ext)) throw new Error("صيغة الصورة غير مدعومة.");
     const target = path.join(this.context.attachmentsPath, `${randomUUID()}${ext}`);
@@ -1228,6 +1250,7 @@ export class BusinessService {
   }
 
   addFileCategory(requestedName: string): FileCategoryRecord {
+    this.requirePermission("files.upload");
     const name = this.cleanCategoryName(requestedName);
     if (this.context.db.prepare("SELECT id FROM file_categories WHERE name=? COLLATE NOCASE").get(name)) {
       throw new Error("يوجد تصنيف بهذا الاسم.");
@@ -1246,6 +1269,7 @@ export class BusinessService {
   }
 
   reorderFileCategories(ids: number[]): void {
+    this.requirePermission("files.upload");
     const categories = this.listFileCategories();
     if (ids.length !== categories.length || new Set(ids).size !== ids.length ||
         ids.some((id) => !categories.some((category) => category.id === id))) {
@@ -1290,6 +1314,7 @@ export class BusinessService {
   }
 
   renameManagedFile(id: number, requestedName: string): ManagedFileRecord {
+    this.requirePermission("files.upload");
     const file = this.getManagedFile(id);
     if (!file) throw new Error("الملف غير موجود.");
     const displayName = this.cleanDisplayName(requestedName, file.extension);
@@ -1319,6 +1344,7 @@ export class BusinessService {
   }
 
   setManagedFileCategory(id: number, categoryId: number): ManagedFileRecord {
+    this.requirePermission("files.upload");
     if (!this.getManagedFile(id)) throw new Error("الملف غير موجود.");
     if (!this.context.db.prepare("SELECT id FROM file_categories WHERE id=?").get(categoryId)) {
       throw new Error("التصنيف المحدد غير موجود.");

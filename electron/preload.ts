@@ -2,6 +2,11 @@ import { contextBridge, ipcRenderer } from "electron";
 import type { AppApi } from "../shared/types";
 
 const api: AppApi = {
+  onNetworkEvent: (listener) => {
+    const handler = (_event: Electron.IpcRendererEvent, value: { event: string; payload?: unknown }) => listener(value);
+    ipcRenderer.on("network:event", handler);
+    return () => ipcRenderer.removeListener("network:event", handler);
+  },
   acquireSoftLock: (entityType, entityId) => ipcRenderer.invoke("locks:acquire", entityType, entityId),
   releaseSoftLock: (entityType, entityId) => ipcRenderer.invoke("locks:release", entityType, entityId),
   getSoftLock: (entityType, entityId) => ipcRenderer.invoke("locks:get", entityType, entityId),
