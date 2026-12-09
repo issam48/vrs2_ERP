@@ -173,6 +173,26 @@ test("employee network API can list categories and upload files to the server", 
   }
 });
 
+test("employee bootstrap APIs provide sequences and saved suggestions", async () => {
+  const { context, service } = setup();
+  const owner = service.setupOwner({
+    username: "owner.bootstrap",
+    full_name: "مالك الاختبار",
+    password: "BootstrapPass123!",
+  });
+  const server = await startLocalServer(context, service, 0);
+  const headers = { Authorization: `Bearer ${owner.session.token}` };
+  try {
+    for (const route of ["/api/sequences", "/api/service-suggestions", "/api/note-suggestions"]) {
+      const response = await fetch(`http://127.0.0.1:${server.port}${route}`, { headers });
+      assert.equal(response.ok, true, route);
+      assert.ok(Array.isArray(await response.json()), route);
+    }
+  } finally {
+    await server.close();
+  }
+});
+
 test("Phase 5 concurrent HTTP document issuance reserves unique invoice numbers", async () => {
   const { context, service } = setup();
   const owner = service.setupOwner({

@@ -1,6 +1,6 @@
 {
   "name": "cyber-cafe-business-manager",
-  "version": "1.0.4",
+  "version": "1.0.5",
   "private": true,
   "description": "Offline business settings and document management for a cyber cafe",
   "main": "dist/main/electron/main.js",
@@ -44,7 +44,7 @@
   "build": {
     "appId": "dz.cybercafe.businessmanager",
     "productName": "Cyber Café - Gestion",
-    "artifactName": "Cyber Café - Gestion Setup 1.0.4.${ext}",
+    "artifactName": "Cyber Café - Gestion Setup 1.0.5.${ext}",
     "directories": {
       "output": "release"
     },

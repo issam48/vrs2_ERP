@@ -262,6 +262,12 @@ function registerNetworkHandlers(): void {
     httpRequest("/api/tax", "GET", undefined, token || networkToken));
   ipcMain.handle("tax:save", (_event, value, token?: string) =>
     httpRequest("/api/tax", "POST", value, token || networkToken));
+  ipcMain.handle("sequences:get", () =>
+    httpRequest("/api/sequences", "GET", undefined, networkToken));
+  ipcMain.handle("service-suggestions:list", () =>
+    httpRequest("/api/service-suggestions", "GET", undefined, networkToken));
+  ipcMain.handle("note-suggestions:list", () =>
+    httpRequest("/api/note-suggestions", "GET", undefined, networkToken));
   ipcMain.handle("customers:list", (_event, search: string, token?: string) =>
     httpRequest(`/api/customers?search=${encodeURIComponent(search)}`, "GET", undefined, token || networkToken));
   ipcMain.handle("customers:save", (_event, value, token?: string) =>

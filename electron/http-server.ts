@@ -137,6 +137,19 @@ export async function startLocalServer(
     catch (error) { response.status(403).json({ error: error instanceof Error ? error.message : String(error) }); }
     finally { service.clearSession(); }
   });
+  app.get("/api/sequences", activate, (_request, response) => {
+    try { response.json(service.getSequences()); }
+    catch (error) { response.status(400).json({ error: error instanceof Error ? error.message : String(error) }); }
+    finally { service.clearSession(); }
+  });
+  app.get("/api/service-suggestions", activate, (_request, response) => {
+    try { response.json(service.listServiceSuggestions()); }
+    finally { service.clearSession(); }
+  });
+  app.get("/api/note-suggestions", activate, (_request, response) => {
+    try { response.json(service.listNoteSuggestions()); }
+    finally { service.clearSession(); }
+  });
   app.get("/api/customers", activate, (request, response) => {
     try { response.json(service.listCustomers(String(request.query.search ?? ""))); }
     finally { service.clearSession(); }
